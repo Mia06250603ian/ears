@@ -1,0 +1,30 @@
+# 构建 Docker 镜像推到 ghcr.io——Zeabur 该账号套餐不允许平台内构建（部署指南「如果平台不让你在线构建」一节），
+# 所以在 GitHub Actions 里构建好，Zeabur 直接拉现成镜像。
+name: build-image
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          # ghcr 路径必须全小写
+          tags: |
+            ghcr.io/mia06250603ian/ears:latest
+            ghcr.io/mia06250603ian/ears:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/Mia06250603ian/ears
