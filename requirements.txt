@@ -4,4 +4,4 @@ numpy
 librosa
 python-multipart
 requests
-onnxruntime
+# onnxruntime  # 声纹锁/环境声用，云端首次部署先不装（见 README v0.2 节）
