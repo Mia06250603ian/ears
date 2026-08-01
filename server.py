@@ -16,9 +16,11 @@ import json
 import os
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import wave
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -95,32 +97,48 @@ def health():
 
 # ── 声学特征：她"怎么说的" ──
 
+ACOUSTIC_WORKER = BASE_DIR / "acoustic_worker.py"
+ACOUSTIC_TIMEOUT_S = int(_env("ACOUSTIC_TIMEOUT_S", "90") or 90)
+
+
+def _wav_duration(wav_path: str) -> float:
+    """只读 wav 头拿时长——零依赖、零内存。子进程挂了时用它兜底,
+    这样「太短就拦下」那道闸不会因为分析失败而误判成 0 秒把整条语音毙掉。"""
+    try:
+        with wave.open(wav_path, "rb") as w:
+            return w.getnframes() / float(w.getframerate() or 16000)
+    except Exception:
+        return 0.0
+
+
 def acoustic_features(wav_path: str) -> dict:
-    import librosa
-    y, sr = librosa.load(wav_path, sr=16000, mono=True)
-    dur = len(y) / sr
-    if dur < 0.3:
-        return {"duration_s": round(dur, 1)}
-    f0 = librosa.yin(y, fmin=60, fmax=500, sr=sr)
-    voiced = f0[(f0 > 60) & (f0 < 500)]
-    rms = librosa.feature.rms(y=y)[0]
-    onset = librosa.onset.onset_strength(y=y, sr=sr)
-    cent = librosa.feature.spectral_centroid(y=y, sr=sr)[0]
-    feats = {
-        "duration_s": round(float(dur), 1),
-        "pitch_hz": round(float(np.mean(voiced)), 1) if len(voiced) else 0.0,
-        "pitch_range": round(float(np.std(voiced)), 1) if len(voiced) else 0.0,
-        "energy": round(float(np.mean(rms)), 4),
-        "energy_sway": round(float(np.std(rms)), 4),          # shimmer的近似：音量起伏
-        "pause_ratio": round(float(np.mean(rms < np.percentile(rms, 20) * 1.5)), 2),
-        "tempo": round(float(np.mean(onset)), 2),
-        "tempo_sway": round(float(np.std(onset)), 2),           # 语速起伏：忽快忽慢
-        "brightness": round(float(np.mean(cent)), 0),          # 频谱质心：音色亮暗
-    }
-    if len(voiced) > 2:
-        # jitter的近似：相邻帧音高抖动
-        feats["pitch_jitter"] = round(float(np.mean(np.abs(np.diff(voiced))) / np.mean(voiced)), 4)
-    return feats
+    """在一次性子进程里算声学特征,算完进程退出、内存当场还给系统。
+
+    为什么不在本进程里算:librosa 的 yin 会拖进 numba+llvmlite 约 200MB,
+    而 Python 不会卸载已导入的模块——常驻进程里跑一次,就永久多占 200MB。
+    实测(2026-08-01 线上容器):ears 启动 34MB,发完第一条语音后 280MB 且再不回落。
+    这台 VPS 只有 3.7GB 且平台没设任何容器内存上限,ears 当时是全机 OOM 第一顺位。
+
+    **算法与参数在 acoustic_worker.py 里逐字保持原样,输出数字不变**,
+    data/profile.json 的滚动基线继续有效。
+
+    子进程失败时只退回时长(语音照常转写,单这条没有语气分析),不让整条消息丢掉。
+    """
+    try:
+        out = subprocess.run(
+            [sys.executable, str(ACOUSTIC_WORKER), wav_path],
+            capture_output=True, text=True, timeout=ACOUSTIC_TIMEOUT_S,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            feats = json.loads(out.stdout)
+            if isinstance(feats, dict) and "duration_s" in feats:
+                return feats
+        print(f"[ears] 声学特征子进程异常 rc={out.returncode} err={out.stderr[-300:]}", flush=True)
+    except subprocess.TimeoutExpired:
+        print(f"[ears] 声学特征子进程超时({ACOUSTIC_TIMEOUT_S}s),本条只记时长", flush=True)
+    except Exception as e:  # noqa: BLE001 — 分析失败绝不能让语音整条丢掉
+        print(f"[ears] 声学特征子进程失败:{e}", flush=True)
+    return {"duration_s": round(_wav_duration(wav_path), 1)}
 
 
 # ── 个人化基线：她"平时什么样" ──
