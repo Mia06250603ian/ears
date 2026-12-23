@@ -14,6 +14,7 @@
 import hmac
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -46,9 +47,11 @@ GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 LLM_KEY = os.environ.get("LLM_API_KEY", "") or GROQ_KEY
 LLM_BASE = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_MODEL = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
+ASR_KEY = os.environ.get("ASR_API_KEY", "") or GROQ_KEY
 ASR_BASE = os.environ.get("ASR_BASE_URL", "https://api.groq.com/openai/v1")
 ASR_MODEL = os.environ.get("ASR_MODEL", "whisper-large-v3")
 ASR_LANG = os.environ.get("ASR_LANG", "zh")
+ASR_PROMPT = os.environ.get("ASR_PROMPT", "")
 # 环境变量用直白名字；SFE_前缀的旧名继续兼容
 def _env(name, default=""):
     return os.environ.get(name, "") or os.environ.get("SFE_" + name, "") or default
@@ -92,7 +95,7 @@ async def token_gate(request, call_next):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "asr": bool(GROQ_KEY), "auth": bool(EARS_TOKEN)}
+    return {"ok": True, "asr": bool(ASR_KEY), "auth": bool(EARS_TOKEN)}
 
 
 # ── 声学特征：她"怎么说的" ──
@@ -195,35 +198,51 @@ def relative_view(feats: dict) -> dict:
 
 # ── 转写与判断 ──
 
+_ASR_TAG_RE = re.compile(r"<\|[^|]+\|>")
+
+
 def transcribe(wav_path: str) -> str:
-    if not GROQ_KEY:
-        raise RuntimeError("GROQ_API_KEY 未配置")
+    if not ASR_KEY:
+        raise RuntimeError("ASR_API_KEY / GROQ_API_KEY 未配置")
+    data = {"model": ASR_MODEL}
+    if "sensevoice" not in ASR_MODEL.lower():
+        if ASR_LANG:
+            data["language"] = ASR_LANG
+        data["temperature"] = "0"
+        if ASR_PROMPT:
+            data["prompt"] = ASR_PROMPT
     with open(wav_path, "rb") as f:
         r = _session.post(
             f"{ASR_BASE}/audio/transcriptions",
-            headers={"Authorization": f"Bearer {GROQ_KEY}"},
+            headers={"Authorization": f"Bearer {ASR_KEY}"},
             files={"file": ("a.wav", f, "audio/wav")},
-            data={"model": ASR_MODEL, "language": ASR_LANG},
+            data=data,
             proxies=_proxies, timeout=60)
     r.raise_for_status()
-    return (r.json().get("text") or "").strip()
+    text = (r.json().get("text") or "").strip()
+    return _ASR_TAG_RE.sub("", text).strip()
 
 
-def judge(text: str, feats: dict, rel: dict) -> dict:
+def judge(text: str, feats: dict, rel: dict, env: list | None = None) -> dict:
     rel_line = f"\n和她平时相比: {json.dumps(rel, ensure_ascii=False)}" if rel else "\n(个人基线还在学习中)"
+    cues = [x["label"] for x in (env or []) if x.get("label")]
+    env_line = f"\n同时听到的声音线索: {'、'.join(cues)}" if cues else ""
     prompt = (
         "你在帮一个AI伴侣听懂主人说话的语气。\n"
         f"她说的话:「{text}」\n"
-        f"声学特征: {json.dumps(feats, ensure_ascii=False)}{rel_line}\n"
+        f"声学特征: {json.dumps(feats, ensure_ascii=False)}{rel_line}{env_line}\n"
         f"从这些标签里选1个最贴切的: {'/'.join(EMOTIONS)}\n"
-        "规则: 特征只是线索, 以说话内容为主; 不要过度解读; hint用一句话描述她此刻的状态, "
-        "只描述状态本身, 不许编造原因或事件。\n"
+        "判断原则:\n"
+        "1. 以说话内容和日常语境为主, 声学特征与声音线索(如笑声、叹气、哭声、哈欠)作辅助。\n"
+        "2. 普通的日常分享、提问、报备或简短闲聊, 若没有明显情绪波动, 默认选「平静」, 不要硬猜成紧张/低落/委屈。\n"
+        "3. 有明显笑意、轻快或开心表达再选「开心/兴奋」; 撒娇语气或软糯黏人表达选「撒娇」; 嘴上说没事但语气低沉/停顿多才考虑「嘴硬」。\n"
+        "4. hint 用一句简短自然的中文描述她此刻的说话状态, 不许编造原因或事件。\n"
         '只输出JSON: {"emotion":"...","confidence":0.0到1.0,"hint":"..."}'
     )
     r = _session.post(
         f"{LLM_BASE}/chat/completions",
         headers={"Authorization": f"Bearer {LLM_KEY}", "Content-Type": "application/json"},
-        json={"model": LLM_MODEL, "max_tokens": 200,
+        json={"model": LLM_MODEL, "max_tokens": 200, "temperature": 0.2,
               "messages": [{"role": "user", "content": prompt}]},
         proxies=_proxies, timeout=30)
     r.raise_for_status()
@@ -305,7 +324,7 @@ async def listen(file: UploadFile = File(...)):
                 clip_name = ""
     rel = relative_view(feats)
     try:
-        emo = judge(text, feats, rel)
+        emo = judge(text, feats, rel, env=env)
     except Exception as exc:
         import traceback
         traceback.print_exc()
