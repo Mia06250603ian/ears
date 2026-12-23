@@ -12,6 +12,7 @@
 配置见 .env（Python自己读，不依赖shell）。Windows/Mac/Linux通用。
 """
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hmac
 import json
 import os
@@ -333,37 +334,44 @@ async def listen(file: UploadFile = File(...)):
                        capture_output=True, timeout=60)
         if not wav.exists():
             return JSONResponse({"error": "音频转码失败，检查ffmpeg是否安装"}, status_code=400)
-        # 先算特征再转写：太短的录音（误触）直接拦下，
-        # 不然Whisper面对空白音频会幻觉出"请点赞订阅"之类的训练语料
-        feats = acoustic_features(str(wav))
-        if feats.get("duration_s", 0) < 0.5:
+        # 先读 wav 头判时长：太短的录音（误触）毫秒级拦下，不等声学子进程
+        dur = _wav_duration(str(wav))
+        if dur < 0.5:
             return JSONResponse({"error": "太短啦，再说一次"}, status_code=400)
-        # 声纹锁：转写之前判断是谁——非主人的声音不转写不上云，只记事件（认人不记话）
-        speaker, similarity = earsplus.speaker_check(str(wav), feats.get("duration_s", 0))
-        env = earsplus.env_sounds(str(wav))
-        if speaker not in (earsplus.OWNER, "学习中"):
-            if speaker.startswith("注册中·"):
-                hint = f"{speaker.split('·', 1)[1]} 的声纹注册中"
-            elif speaker == "陌生声音":
-                hint = "有别的声音出现（未记录内容）"
-            else:
-                hint = f"{speaker}说话了（内容未记录）"
-            entry = {
-                "ts": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
-                "text": "", "emotion": "", "confidence": 0, "hint": hint,
-                "features": {"duration_s": feats.get("duration_s", 0)}, "relative": {},
-                "speaker": speaker, "similarity": similarity, "env_sounds": env, "audio": "",
-            }
-            with _data_lock:
-                with LOG_FILE.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            return {"ts": entry["ts"], "text": "", "emotion": "",
-                    "hint": hint, "speaker": speaker,
-                    "similarity": similarity, "env_sounds": env}
-        try:
-            text = transcribe(str(wav))
-        except Exception as exc:
-            return JSONResponse({"error": f"转写失败: {exc}"}, status_code=502)
+        # 声学特征、环境声与（通过声纹锁后的）云端转写并发跑，大幅缩短等待时间
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            feats_fut = pool.submit(acoustic_features, str(wav))
+            env_fut = pool.submit(earsplus.env_sounds, str(wav))
+            # 声纹锁：转写之前判断是谁——非主人的声音不转写不上云，只记事件（认人不记话）
+            speaker, similarity = earsplus.speaker_check(str(wav), dur)
+            if speaker not in (earsplus.OWNER, "学习中"):
+                feats = feats_fut.result()
+                env = env_fut.result()
+                if speaker.startswith("注册中·"):
+                    hint = f"{speaker.split('·', 1)[1]} 的声纹注册中"
+                elif speaker == "陌生声音":
+                    hint = "有别的声音出现（未记录内容）"
+                else:
+                    hint = f"{speaker}说话了（内容未记录）"
+                entry = {
+                    "ts": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
+                    "text": "", "emotion": "", "confidence": 0, "hint": hint,
+                    "features": {"duration_s": feats.get("duration_s", round(dur, 1))}, "relative": {},
+                    "speaker": speaker, "similarity": similarity, "env_sounds": env, "audio": "",
+                }
+                with _data_lock:
+                    with LOG_FILE.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                return {"ts": entry["ts"], "text": "", "emotion": "",
+                        "hint": hint, "speaker": speaker,
+                        "similarity": similarity, "env_sounds": env}
+            text_fut = pool.submit(transcribe, str(wav))
+            try:
+                text = text_fut.result()
+            except Exception as exc:
+                return JSONResponse({"error": f"转写失败: {exc}"}, status_code=502)
+            feats = feats_fut.result()
+            env = env_fut.result()
         if GEMINI_KEY and text:
             try:
                 if wav.stat().st_size <= 8 * 1024 * 1024:
