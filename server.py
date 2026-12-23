@@ -11,6 +11,7 @@
 
 配置见 .env（Python自己读，不依赖shell）。Windows/Mac/Linux通用。
 """
+import base64
 import hmac
 import json
 import os
@@ -47,6 +48,8 @@ GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 LLM_KEY = os.environ.get("LLM_API_KEY", "") or GROQ_KEY
 LLM_BASE = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_MODEL = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 ASR_KEY = os.environ.get("ASR_API_KEY", "") or GROQ_KEY
 ASR_BASE = os.environ.get("ASR_BASE_URL", "https://api.groq.com/openai/v1")
 ASR_MODEL = os.environ.get("ASR_MODEL", "whisper-large-v3")
@@ -95,7 +98,7 @@ async def token_gate(request, call_next):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "asr": bool(ASR_KEY), "auth": bool(EARS_TOKEN)}
+    return {"ok": True, "asr": bool(ASR_KEY), "emotion_audio": bool(GEMINI_KEY), "auth": bool(EARS_TOKEN)}
 
 
 # ── 声学特征：她"怎么说的" ──
@@ -223,7 +226,59 @@ def transcribe(wav_path: str) -> str:
     return _ASR_TAG_RE.sub("", text).strip()
 
 
-def judge(text: str, feats: dict, rel: dict, env: list | None = None) -> dict:
+def _parse_judge_json(raw: str) -> dict:
+    s, e = raw.find("{"), raw.rfind("}")
+    if s < 0 or e < s:
+        raise ValueError(f"无效JSON: {raw[:120]}")
+    out = json.loads(raw[s:e + 1])
+    if out.get("emotion") not in EMOTIONS:
+        out["emotion"] = "平静"
+    return out
+
+
+def _judge_gemini_audio(wav_bytes: bytes, text: str, rel: dict, env: list | None = None) -> dict:
+    rel_line = f"\n和她平时相比: {json.dumps(rel, ensure_ascii=False)}" if rel else ""
+    cues = [x["label"] for x in (env or []) if x.get("label")]
+    env_line = f"\n环境声线索: {'、'.join(cues)}" if cues else ""
+    prompt = (
+        "你在帮一个AI伴侣仔细听主人发来的这段原声语音, 判断她此刻真实的情绪和语气。\n"
+        f"语音转写参考:「{text}」{rel_line}{env_line}\n"
+        f"请直接结合你听到的真实语调、笑意、停顿、气声、尾音起伏与说话内容, 从这些标签里选1个最贴切的: {'/'.join(EMOTIONS)}\n"
+        "判断原则:\n"
+        "1. 优先相信你亲耳听到的真实语气和语调, 不要把正常日常聊天硬猜成紧张/低落/委屈; 没有明显情绪起伏就选「平静」。\n"
+        "2. 带着明显笑意、轻快上扬再选「开心/兴奋」; 声音软糯、拖音黏人选「撒娇」; 嘴上说没事但语气发闷/叹气/委屈才选「嘴硬/委屈」。\n"
+        "3. hint 用一句简短自然的中文描述你听到的说话状态(比如语气温柔轻快、带点笑意、听起来有点困等), 不许编造没说的原因或事件。\n"
+        '只输出JSON: {"emotion":"...","confidence":0.0到1.0,"hint":"..."}'
+    )
+    gen_cfg = {"temperature": 0.2, "maxOutputTokens": 250, "responseMimeType": "application/json"}
+    if "2.5" in GEMINI_MODEL:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    payload = {
+        "contents": [{
+            "parts": [
+                {"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}},
+                {"text": prompt},
+            ]
+        }],
+        "generationConfig": gen_cfg,
+    }
+    r = _session.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+        json=payload,
+        proxies=_proxies, timeout=25)
+    r.raise_for_status()
+    parts = r.json()["candidates"][0]["content"]["parts"]
+    raw = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+    return _parse_judge_json(raw)
+
+
+def judge(text: str, feats: dict, rel: dict, env: list | None = None, wav_bytes: bytes | None = None) -> dict:
+    if GEMINI_KEY and wav_bytes:
+        try:
+            return _judge_gemini_audio(wav_bytes, text, rel, env=env)
+        except Exception as exc:
+            print(f"[ears] Gemini 原生音频情绪判断回退 Groq: {exc}", flush=True)
     rel_line = f"\n和她平时相比: {json.dumps(rel, ensure_ascii=False)}" if rel else "\n(个人基线还在学习中)"
     cues = [x["label"] for x in (env or []) if x.get("label")]
     env_line = f"\n同时听到的声音线索: {'、'.join(cues)}" if cues else ""
@@ -247,11 +302,7 @@ def judge(text: str, feats: dict, rel: dict, env: list | None = None) -> dict:
         proxies=_proxies, timeout=30)
     r.raise_for_status()
     raw = r.json()["choices"][0]["message"]["content"].strip()
-    s, e = raw.find("{"), raw.rfind("}")
-    out = json.loads(raw[s:e + 1])
-    if out.get("emotion") not in EMOTIONS:
-        out["emotion"] = "平静"
-    return out
+    return _parse_judge_json(raw)
 
 
 def fire_webhook(entry: dict) -> None:
@@ -273,6 +324,7 @@ async def listen(file: UploadFile = File(...)):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     raw = await file.read()
     clip_name = ""
+    wav_bytes: bytes | None = None
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / ("in" + (Path(file.filename or "a.webm").suffix or ".webm"))
         src.write_bytes(raw)
@@ -312,6 +364,12 @@ async def listen(file: UploadFile = File(...)):
             text = transcribe(str(wav))
         except Exception as exc:
             return JSONResponse({"error": f"转写失败: {exc}"}, status_code=502)
+        if GEMINI_KEY and text:
+            try:
+                if wav.stat().st_size <= 8 * 1024 * 1024:
+                    wav_bytes = wav.read_bytes()
+            except Exception:
+                wav_bytes = None
         if KEEP_AUDIO:
             try:
                 CLIPS_DIR.mkdir(parents=True, exist_ok=True)
@@ -324,7 +382,7 @@ async def listen(file: UploadFile = File(...)):
                 clip_name = ""
     rel = relative_view(feats)
     try:
-        emo = judge(text, feats, rel, env=env)
+        emo = judge(text, feats, rel, env=env, wav_bytes=wav_bytes)
     except Exception as exc:
         import traceback
         traceback.print_exc()
