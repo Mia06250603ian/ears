@@ -242,16 +242,17 @@ def _judge_gemini_audio(wav_bytes: bytes, text: str, rel: dict, env: list | None
     cues = [x["label"] for x in (env or []) if x.get("label")]
     env_line = f"\n环境声线索: {'、'.join(cues)}" if cues else ""
     prompt = (
-        "你在帮一个AI伴侣仔细听主人发来的这段原声语音, 判断她此刻真实的情绪和语气。\n"
+        "你在帮一个AI伴侣仔细听主人发来的这段原声语音, 判断她此刻真实的情绪和语气, 并顺手校对语音转写。\n"
         f"语音转写参考:「{text}」{rel_line}{env_line}\n"
         f"请直接结合你听到的真实语调、笑意、停顿、气声、尾音起伏与说话内容, 从这些标签里选1个最贴切的: {'/'.join(EMOTIONS)}\n"
         "判断原则:\n"
         "1. 优先相信你亲耳听到的真实语气和语调, 不要把正常日常聊天硬猜成紧张/低落/委屈; 没有明显情绪起伏就选「平静」。\n"
         "2. 带着明显笑意、轻快上扬再选「开心/兴奋」; 声音软糯、拖音黏人选「撒娇」; 嘴上说没事但语气发闷/叹气/委屈才选「嘴硬/委屈」。\n"
         "3. hint 用一句简短自然的中文描述你听到的说话状态(比如语气温柔轻快、带点笑意、听起来有点困等), 不许编造没说的原因或事件。\n"
-        '只输出JSON: {"emotion":"...","confidence":0.0到1.0,"hint":"..."}'
+        "4. text 请对照你亲耳听到的原声, 修正参考转写里的生僻字、同音错别字、专有名词或人名; 只改明显听错的字, 绝不增删句子、不改口癖、不翻译; 若参考转写已经准确就原样返回。\n"
+        '只输出JSON: {"emotion":"...","confidence":0.0到1.0,"hint":"...","text":"校对后的完整原话"}'
     )
-    gen_cfg = {"temperature": 0.2, "maxOutputTokens": 250, "responseMimeType": "application/json"}
+    gen_cfg = {"temperature": 0.2, "maxOutputTokens": 500, "responseMimeType": "application/json"}
     if "2.5" in GEMINI_MODEL:
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
     payload = {
@@ -271,7 +272,18 @@ def _judge_gemini_audio(wav_bytes: bytes, text: str, rel: dict, env: list | None
     r.raise_for_status()
     parts = r.json()["candidates"][0]["content"]["parts"]
     raw = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-    return _parse_judge_json(raw)
+    out = _parse_judge_json(raw)
+    out["judge_by"] = "gemini"
+    fixed = out.get("text")
+    if isinstance(fixed, str):
+        fixed = fixed.strip()
+        if fixed and (not text or 0.4 * len(text) <= len(fixed) <= 2.2 * len(text) + 6):
+            out["text"] = fixed
+        else:
+            out.pop("text", None)
+    else:
+        out.pop("text", None)
+    return out
 
 
 def judge(text: str, feats: dict, rel: dict, env: list | None = None, wav_bytes: bytes | None = None) -> dict:
@@ -303,7 +315,9 @@ def judge(text: str, feats: dict, rel: dict, env: list | None = None, wav_bytes:
         proxies=_proxies, timeout=30)
     r.raise_for_status()
     raw = r.json()["choices"][0]["message"]["content"].strip()
-    return _parse_judge_json(raw)
+    out = _parse_judge_json(raw)
+    out["judge_by"] = "groq"
+    return out
 
 
 def fire_webhook(entry: dict) -> None:
@@ -395,10 +409,14 @@ async def listen(file: UploadFile = File(...)):
         import traceback
         traceback.print_exc()
         emo = {"emotion": "平静", "confidence": 0.0, "hint": f"情绪判断失败: {exc}"}
+    corrected = emo.get("text")
+    if isinstance(corrected, str) and corrected.strip():
+        text = corrected.strip()
     entry = {
         "ts": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
         "text": text, "emotion": emo.get("emotion", "平静"),
         "confidence": emo.get("confidence", 0), "hint": emo.get("hint", ""),
+        "judge_by": emo.get("judge_by", ""),
         "features": feats, "relative": rel, "audio": clip_name,
         "speaker": speaker, "similarity": similarity, "env_sounds": env,
     }
@@ -432,6 +450,62 @@ async def recent(n: int = 20):
         return []
     lines = LOG_FILE.read_text(encoding="utf-8").splitlines()[-n:]
     return [json.loads(l) for l in lines]
+
+
+@app.get("/api/stats")
+def stats():
+    """今日与本月的转写/情绪判断用量统计，供前端语音额度卡展示。"""
+    now = datetime.now(timezone(timedelta(hours=8)))
+    today_str = now.strftime("%Y-%m-%d")
+    month_str = now.strftime("%Y-%m")
+    today = {"date": today_str, "count": 0, "seconds": 0.0, "gemini": 0, "groq": 0}
+    month = {"month": month_str, "count": 0, "seconds": 0.0, "gemini": 0, "groq": 0}
+    total = 0
+    if LOG_FILE.exists():
+        for line in LOG_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except Exception:
+                continue
+            if not e.get("text"):
+                continue
+            total += 1
+            ts = str(e.get("ts") or "")
+            dur = float((e.get("features") or {}).get("duration_s") or 0.0)
+            by = e.get("judge_by") or ""
+            if ts.startswith(month_str):
+                month["count"] += 1
+                month["seconds"] += dur
+                if by == "gemini":
+                    month["gemini"] += 1
+                elif by == "groq":
+                    month["groq"] += 1
+            if ts.startswith(today_str):
+                today["count"] += 1
+                today["seconds"] += dur
+                if by == "gemini":
+                    today["gemini"] += 1
+                elif by == "groq":
+                    today["groq"] += 1
+    today["seconds"] = round(today["seconds"], 1)
+    month["seconds"] = round(month["seconds"], 1)
+    asr_base_l = ASR_BASE.lower()
+    asr_provider = "siliconflow" if "siliconflow" in asr_base_l else ("groq" if "groq" in asr_base_l else "custom")
+    return {
+        "ok": True,
+        "today": today,
+        "month": month,
+        "total": total,
+        "emotionAudio": bool(GEMINI_KEY),
+        "asrProvider": asr_provider,
+        "asrModel": ASR_MODEL,
+        "asrFree": "sensevoice" in ASR_MODEL.lower() and asr_provider == "siliconflow",
+        "geminiModel": GEMINI_MODEL if GEMINI_KEY else "",
+        "geminiDailyLimit": int(_env("GEMINI_DAILY_LIMIT", "250") or 250),
+    }
 
 
 def rebuild_profile(entries: list) -> None:
