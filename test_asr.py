@@ -280,12 +280,40 @@ class TestListenPipeline(unittest.TestCase):
             raise AssertionError(url)
 
         res, stats, logged = self._run_listen(fake_post)
-        self.assertEqual(len(calls), 3)  # Gemini 429 -> Groq ASR -> Groq mood (no second Gemini call)
+        self.assertEqual(len(calls), 4)  # Gemini Flash 429 -> Flash-Lite 429 -> Groq ASR -> Groq mood
         self.assertEqual(res["text"], "帮我点杯冰美式")
         self.assertEqual(len(logged), 1)
         self.assertEqual(stats["today"]["count"], 1)
         self.assertEqual(stats["today"]["gemini"], 0)
         self.assertEqual(stats["today"]["groq"], 1)
+        self.assertEqual(stats["geminiDailyLimit"], 40)
+
+    def test_gemini_flash_429_switches_to_flash_lite_before_groq(self):
+        calls = []
+
+        def fake_post(url, **kw):
+            calls.append(url)
+            if "gemini-2.5-flash:" in url:
+                return _FakeResp({"error": "rate limit"}, status_code=429)
+            if "gemini-2.5-flash-lite:" in url:
+                return _FakeResp({
+                    "candidates": [{"content": {"parts": [{
+                        "text": json.dumps({
+                            "text": "切到轻量版也照样听得清",
+                            "emotion": "平静",
+                            "confidence": 0.88,
+                            "hint": "语气温和自然",
+                        }, ensure_ascii=False)
+                    }]}}]
+                })
+            raise AssertionError(f"unexpected fallback url: {url}")
+
+        res, stats, logged = self._run_listen(fake_post)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res["text"], "切到轻量版也照样听得清")
+        self.assertEqual(stats["today"]["gemini"], 1)
+        self.assertEqual(stats["today"]["groq"], 0)
+        self.assertEqual(stats["geminiDailyLimit"], 40)
 
     def test_gemini_429_and_groq_whisper_ad_filtered_to_empty(self):
         def fake_post(url, **kw):

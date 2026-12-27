@@ -53,8 +53,9 @@ LLM_BASE = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_MODEL = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite")
 GEMINI_STT = os.environ.get("GEMINI_STT", "1") != "0"
-GEMINI_TIMEOUT_S = int(os.environ.get("GEMINI_TIMEOUT_S", "25") or 25)
+GEMINI_TIMEOUT_S = int(os.environ.get("GEMINI_TIMEOUT_S", "20") or 20)
 ASR_KEY = os.environ.get("ASR_API_KEY", "") or GROQ_KEY
 ASR_BASE = os.environ.get("ASR_BASE_URL", "https://api.groq.com/openai/v1")
 ASR_MODEL = os.environ.get("ASR_MODEL", "whisper-large-v3")
@@ -321,28 +322,48 @@ def _parse_judge_json(raw: str) -> dict:
     return out
 
 
+def _gemini_models() -> list[str]:
+    models = [GEMINI_MODEL] if GEMINI_MODEL else []
+    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL not in models:
+        models.append(GEMINI_FALLBACK_MODEL)
+    return models
+
+
 def _gemini_generate_audio_json(wav_bytes: bytes, prompt: str, max_tokens: int = 1024) -> dict:
-    gen_cfg = {"temperature": 0.2, "maxOutputTokens": max_tokens, "responseMimeType": "application/json"}
-    if "2.5" in GEMINI_MODEL:
-        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-    payload = {
-        "contents": [{
-            "parts": [
-                {"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}},
-                {"text": prompt},
-            ]
-        }],
-        "generationConfig": gen_cfg,
-    }
-    r = _session.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-        headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
-        json=payload,
-        proxies=_proxies, timeout=GEMINI_TIMEOUT_S)
-    r.raise_for_status()
-    parts = r.json()["candidates"][0]["content"]["parts"]
-    raw = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-    return _parse_judge_json(raw)
+    models = _gemini_models()
+    last_exc: Exception | None = None
+    b64 = base64.b64encode(wav_bytes).decode("ascii")
+    for idx, model in enumerate(models):
+        gen_cfg = {"temperature": 0.2, "maxOutputTokens": max_tokens, "responseMimeType": "application/json"}
+        if "2.5" in model:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        payload = {
+            "contents": [{
+                "parts": [
+                    {"inline_data": {"mime_type": "audio/wav", "data": b64}},
+                    {"text": prompt},
+                ]
+            }],
+            "generationConfig": gen_cfg,
+        }
+        try:
+            r = _session.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+                json=payload,
+                proxies=_proxies, timeout=GEMINI_TIMEOUT_S)
+            r.raise_for_status()
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            raw = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+            out = _parse_judge_json(raw)
+            out["gemini_model"] = model
+            return out
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < len(models):
+                print(f"[ears] Gemini({model}) 失败, 切换备用 Gemini({models[idx + 1]}): {exc}", flush=True)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _listen_gemini_audio(wav_bytes: bytes, rel: dict, env: list | None = None) -> dict:
@@ -652,6 +673,7 @@ def stats():
         asr_provider = "siliconflow" if "siliconflow" in asr_base_l else ("groq" if "groq" in asr_base_l else "custom")
         asr_model = ASR_MODEL
         asr_free = "sensevoice" in ASR_MODEL.lower() and asr_provider == "siliconflow"
+    default_gem_limit = 20 * max(1, len(_gemini_models()))
     return {
         "ok": True,
         "today": today,
@@ -662,7 +684,7 @@ def stats():
         "asrModel": asr_model,
         "asrFree": asr_free,
         "geminiModel": GEMINI_MODEL if GEMINI_KEY else "",
-        "geminiDailyLimit": int(_env("GEMINI_DAILY_LIMIT", "250") or 250),
+        "geminiDailyLimit": int(_env("GEMINI_DAILY_LIMIT", str(default_gem_limit)) or default_gem_limit),
     }
 
 
