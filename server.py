@@ -11,6 +11,8 @@
 
 配置见 .env（Python自己读，不依赖shell）。Windows/Mac/Linux通用。
 """
+from __future__ import annotations
+
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import hmac
@@ -51,11 +53,16 @@ LLM_BASE = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_MODEL = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_STT = os.environ.get("GEMINI_STT", "1") != "0"
+GEMINI_TIMEOUT_S = int(os.environ.get("GEMINI_TIMEOUT_S", "25") or 25)
 ASR_KEY = os.environ.get("ASR_API_KEY", "") or GROQ_KEY
 ASR_BASE = os.environ.get("ASR_BASE_URL", "https://api.groq.com/openai/v1")
 ASR_MODEL = os.environ.get("ASR_MODEL", "whisper-large-v3")
 ASR_LANG = os.environ.get("ASR_LANG", "zh")
 ASR_PROMPT = os.environ.get("ASR_PROMPT", "")
+ASR_TIMEOUT_S = int(os.environ.get("ASR_TIMEOUT_S", "12") or 12)
+GROQ_ASR_BASE = "https://api.groq.com/openai/v1"
+GROQ_ASR_MODEL = os.environ.get("GROQ_ASR_MODEL", "whisper-large-v3")
 # 环境变量用直白名字；SFE_前缀的旧名继续兼容
 def _env(name, default=""):
     return os.environ.get(name, "") or os.environ.get("SFE_" + name, "") or default
@@ -99,7 +106,12 @@ async def token_gate(request, call_next):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "asr": bool(ASR_KEY), "emotion_audio": bool(GEMINI_KEY), "auth": bool(EARS_TOKEN)}
+    return {
+        "ok": True,
+        "asr": bool(ASR_KEY or (GEMINI_KEY and GEMINI_STT)),
+        "emotion_audio": bool(GEMINI_KEY),
+        "auth": bool(EARS_TOKEN),
+    }
 
 
 # ── 声学特征：她"怎么说的" ──
@@ -203,28 +215,100 @@ def relative_view(feats: dict) -> dict:
 # ── 转写与判断 ──
 
 _ASR_TAG_RE = re.compile(r"<\|[^|]+\|>")
+_PUNCT_SPACE_RE = re.compile(r"[\s，。！？、,.!?~～…—\-_:：;；\"'“”‘’()（）\[\]【】]+")
+# Whisper 在纯静音/环境杂音下常幻觉出视频片尾字幕广告
+_WHISPER_AD_RE = re.compile(
+    r"(请不吝点赞|明镜与点点|订阅.{0,6}转发.{0,6}打赏|打赏支持|字幕由.{0,20}(提供|制作|志愿者)|"
+    r"amara\.org|优优独播剧场|yoyo\s*television|subtitles\s+by|captions\s+by|"
+    r"thank\s+you\s+for\s+watching|thanks\s+for\s+watching|please\s+subscribe|like\s+and\s+subscribe|"
+    r"中文字幕制作|cc字幕|请订阅我的频道)",
+    re.IGNORECASE,
+)
+_WHISPER_OUTRO_ONLY = {
+    "谢谢观看", "感谢观看", "感谢收看", "谢谢收看", "请订阅", "订阅频道",
+    "字幕", "中文字幕", "mbc뉴스",
+}
+_WHISPER_SOFT_HALLUCINATION = {
+    "谢谢大家", "you", "thankyou", "thanks", "bye", "mbc",
+}
+_DEFAULT_ZH_WHISPER_PROMPT = "以下是普通话简体中文日常对话。"
+
+
+def _clean_whisper_payload(payload: dict) -> str:
+    """结合 Whisper verbose_json 的 segments 与广告黑名单，过滤纯静音幻觉。"""
+    segments = payload.get("segments")
+    if isinstance(segments, list):
+        if not segments:
+            return ""
+        kept = []
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            seg_text = _ASR_TAG_RE.sub("", str(seg.get("text") or "")).strip()
+            if not seg_text:
+                continue
+            nsp = float(seg.get("no_speech_prob") or 0.0)
+            avg_lp = seg.get("avg_logprob")
+            avg_lp = float(avg_lp) if avg_lp is not None else 0.0
+            if nsp >= 0.85 or (nsp >= 0.65 and avg_lp <= -0.8):
+                continue
+            if _WHISPER_AD_RE.search(seg_text):
+                continue
+            norm = _PUNCT_SPACE_RE.sub("", seg_text).lower()
+            if not norm or norm in _WHISPER_OUTRO_ONLY:
+                continue
+            if norm in _WHISPER_SOFT_HALLUCINATION and (nsp >= 0.35 or avg_lp <= -0.7):
+                continue
+            kept.append(seg_text)
+        text = "".join(kept).strip()
+    else:
+        text = _ASR_TAG_RE.sub("", str(payload.get("text") or "")).strip()
+    norm_all = _PUNCT_SPACE_RE.sub("", text).lower()
+    if not text or not norm_all or norm_all in _WHISPER_OUTRO_ONLY or _WHISPER_AD_RE.search(text):
+        return ""
+    return text
+
+
+def _call_asr(wav_path: str, base: str, key: str, model: str, timeout_s: int) -> str:
+    is_sensevoice = "sensevoice" in model.lower()
+    is_whisper = "whisper" in model.lower()
+    data = {"model": model}
+    if not is_sensevoice:
+        if ASR_LANG:
+            data["language"] = ASR_LANG
+        data["temperature"] = "0"
+        prompt = ASR_PROMPT or (_DEFAULT_ZH_WHISPER_PROMPT if is_whisper and ASR_LANG.lower().startswith("zh") else "")
+        if prompt:
+            data["prompt"] = prompt
+    if is_whisper:
+        data["response_format"] = "verbose_json"
+    with open(wav_path, "rb") as f:
+        r = _session.post(
+            f"{base.rstrip('/')}/audio/transcriptions",
+            headers={"Authorization": f"Bearer {key}"},
+            files={"file": ("a.wav", f, "audio/wav")},
+            data=data,
+            proxies=_proxies, timeout=timeout_s)
+    r.raise_for_status()
+    payload = r.json()
+    if is_whisper:
+        return _clean_whisper_payload(payload)
+    text = (payload.get("text") or "").strip()
+    return _ASR_TAG_RE.sub("", text).strip()
 
 
 def transcribe(wav_path: str) -> str:
     if not ASR_KEY:
         raise RuntimeError("ASR_API_KEY / GROQ_API_KEY 未配置")
-    data = {"model": ASR_MODEL}
-    if "sensevoice" not in ASR_MODEL.lower():
-        if ASR_LANG:
-            data["language"] = ASR_LANG
-        data["temperature"] = "0"
-        if ASR_PROMPT:
-            data["prompt"] = ASR_PROMPT
-    with open(wav_path, "rb") as f:
-        r = _session.post(
-            f"{ASR_BASE}/audio/transcriptions",
-            headers={"Authorization": f"Bearer {ASR_KEY}"},
-            files={"file": ("a.wav", f, "audio/wav")},
-            data=data,
-            proxies=_proxies, timeout=60)
-    r.raise_for_status()
-    text = (r.json().get("text") or "").strip()
-    return _ASR_TAG_RE.sub("", text).strip()
+    has_groq_fallback = bool(GROQ_KEY) and ("groq.com" not in ASR_BASE.lower())
+    primary_timeout = ASR_TIMEOUT_S if has_groq_fallback else max(ASR_TIMEOUT_S, 30)
+    try:
+        return _call_asr(wav_path, ASR_BASE, ASR_KEY, ASR_MODEL, primary_timeout)
+    except Exception as exc:
+        if not has_groq_fallback:
+            raise
+        print(f"[ears] 主转写失败({ASR_MODEL}), 回退 Groq({GROQ_ASR_MODEL}): {exc}", flush=True)
+        return _call_asr(wav_path, GROQ_ASR_BASE, GROQ_KEY, GROQ_ASR_MODEL, 25)
 
 
 def _parse_judge_json(raw: str) -> dict:
@@ -237,22 +321,8 @@ def _parse_judge_json(raw: str) -> dict:
     return out
 
 
-def _judge_gemini_audio(wav_bytes: bytes, text: str, rel: dict, env: list | None = None) -> dict:
-    rel_line = f"\n和她平时相比: {json.dumps(rel, ensure_ascii=False)}" if rel else ""
-    cues = [x["label"] for x in (env or []) if x.get("label")]
-    env_line = f"\n环境声线索: {'、'.join(cues)}" if cues else ""
-    prompt = (
-        "你在帮一个AI伴侣仔细听主人发来的这段原声语音, 判断她此刻真实的情绪和语气, 并顺手校对语音转写。\n"
-        f"语音转写参考:「{text}」{rel_line}{env_line}\n"
-        f"请直接结合你听到的真实语调、笑意、停顿、气声、尾音起伏与说话内容, 从这些标签里选1个最贴切的: {'/'.join(EMOTIONS)}\n"
-        "判断原则:\n"
-        "1. 优先相信你亲耳听到的真实语气和语调, 不要把正常日常聊天硬猜成紧张/低落/委屈; 没有明显情绪起伏就选「平静」。\n"
-        "2. 带着明显笑意、轻快上扬再选「开心/兴奋」; 声音软糯、拖音黏人选「撒娇」; 嘴上说没事但语气发闷/叹气/委屈才选「嘴硬/委屈」。\n"
-        "3. hint 用一句简短自然的中文描述你听到的说话状态(比如语气温柔轻快、带点笑意、听起来有点困等), 不许编造没说的原因或事件。\n"
-        "4. text 请对照你亲耳听到的原声, 修正参考转写里的生僻字、同音错别字、专有名词或人名; 只改明显听错的字, 绝不增删句子、不改口癖、不翻译; 若参考转写已经准确就原样返回。\n"
-        '只输出JSON: {"emotion":"...","confidence":0.0到1.0,"hint":"...","text":"校对后的完整原话"}'
-    )
-    gen_cfg = {"temperature": 0.2, "maxOutputTokens": 500, "responseMimeType": "application/json"}
+def _gemini_generate_audio_json(wav_bytes: bytes, prompt: str, max_tokens: int = 1024) -> dict:
+    gen_cfg = {"temperature": 0.2, "maxOutputTokens": max_tokens, "responseMimeType": "application/json"}
     if "2.5" in GEMINI_MODEL:
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
     payload = {
@@ -268,11 +338,60 @@ def _judge_gemini_audio(wav_bytes: bytes, text: str, rel: dict, env: list | None
         f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
         headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
         json=payload,
-        proxies=_proxies, timeout=25)
+        proxies=_proxies, timeout=GEMINI_TIMEOUT_S)
     r.raise_for_status()
     parts = r.json()["candidates"][0]["content"]["parts"]
     raw = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-    out = _parse_judge_json(raw)
+    return _parse_judge_json(raw)
+
+
+def _listen_gemini_audio(wav_bytes: bytes, rel: dict, env: list | None = None) -> dict:
+    """Gemini 原生音频一步完成：简体中文转写 + 真实语气情绪判断。"""
+    rel_line = f"\n和她平时相比: {json.dumps(rel, ensure_ascii=False)}" if rel else ""
+    cues = [x["label"] for x in (env or []) if x.get("label")]
+    env_line = f"\n环境声线索: {'、'.join(cues)}" if cues else ""
+    prompt = (
+        "你在帮一个AI伴侣仔细听主人发来的这段原声语音, 请一步完成两件事: "
+        "① 逐字准确转写她说的话; ② 判断她此刻真实的情绪和语气。"
+        f"{rel_line}{env_line}\n"
+        f"情绪标签请从这些里选1个最贴切的: {'/'.join(EMOTIONS)}\n"
+        "要求:\n"
+        "1. text 请严格按你亲耳听到的原声逐字转写, 一律使用简体中文(保留自然口癖、语气词与中英文混说), "
+        "绝不增删改写句子、不翻译、不用繁体字。\n"
+        "2. 如果音频里是纯静音、只有环境杂音/风声/敲击声、听不清任何说话内容, text 必须返回空字符串 \"\", "
+        "绝不编造任何文字或视频字幕广告。\n"
+        "3. 情绪判断优先相信你亲耳听到的真实语气和语调, 日常闲聊没有明显起伏就选「平静」; "
+        "带明显笑意轻快上扬选「开心/兴奋」; 声音软糯拖音黏人选「撒娇」; 嘴上说没事但语气发闷叹气委屈选「嘴硬/委屈」。\n"
+        "4. hint 用一句简短自然的中文描述你听到的说话状态(如语气温柔轻快、带点笑意、听起来有点困), 不许编造没说的原因或事件。\n"
+        '只输出JSON: {"text":"转写后的完整简体中文原话(无人声则空字符串)","emotion":"...","confidence":0.0到1.0,"hint":"..."}'
+    )
+    out = _gemini_generate_audio_json(wav_bytes, prompt, max_tokens=1024)
+    text = str(out.get("text") or "").strip()
+    norm = _PUNCT_SPACE_RE.sub("", text).lower()
+    if not text or not norm or norm in _WHISPER_OUTRO_ONLY or _WHISPER_AD_RE.search(text):
+        text = ""
+    out["text"] = text
+    out["judge_by"] = "gemini"
+    out["asr_by"] = "gemini"
+    return out
+
+
+def _judge_gemini_audio(wav_bytes: bytes, text: str, rel: dict, env: list | None = None) -> dict:
+    rel_line = f"\n和她平时相比: {json.dumps(rel, ensure_ascii=False)}" if rel else ""
+    cues = [x["label"] for x in (env or []) if x.get("label")]
+    env_line = f"\n环境声线索: {'、'.join(cues)}" if cues else ""
+    prompt = (
+        "你在帮一个AI伴侣仔细听主人发来的这段原声语音, 判断她此刻真实的情绪和语气, 并顺手校对语音转写。\n"
+        f"语音转写参考:「{text}」{rel_line}{env_line}\n"
+        f"请直接结合你听到的真实语调、笑意、停顿、气声、尾音起伏与说话内容, 从这些标签里选1个最贴切的: {'/'.join(EMOTIONS)}\n"
+        "判断原则:\n"
+        "1. 优先相信你亲耳听到的真实语气和语调, 不要把正常日常聊天硬猜成紧张/低落/委屈; 没有明显情绪起伏就选「平静」。\n"
+        "2. 带着明显笑意、轻快上扬再选「开心/兴奋」; 声音软糯、拖音黏人选「撒娇」; 嘴上说没事但语气发闷/叹气/委屈才选「嘴硬/委屈」。\n"
+        "3. hint 用一句简短自然的中文描述你听到的说话状态(比如语气温柔轻快、带点笑意、听起来有点困等), 不许编造没说的原因或事件。\n"
+        "4. text 请对照你亲耳听到的原声, 一律整理为简体中文, 修正参考转写里的繁体字、生僻字、同音错别字、专有名词或人名; 只修正错字与繁体, 绝不增删句子、不改口癖、不翻译。\n"
+        '只输出JSON: {"emotion":"...","confidence":0.0到1.0,"hint":"...","text":"校对后的完整简体原话"}'
+    )
+    out = _gemini_generate_audio_json(wav_bytes, prompt, max_tokens=1024)
     out["judge_by"] = "gemini"
     fixed = out.get("text")
     if isinstance(fixed, str):
@@ -286,12 +405,7 @@ def _judge_gemini_audio(wav_bytes: bytes, text: str, rel: dict, env: list | None
     return out
 
 
-def judge(text: str, feats: dict, rel: dict, env: list | None = None, wav_bytes: bytes | None = None) -> dict:
-    if GEMINI_KEY and wav_bytes:
-        try:
-            return _judge_gemini_audio(wav_bytes, text, rel, env=env)
-        except Exception as exc:
-            print(f"[ears] Gemini 原生音频情绪判断回退 Groq: {exc}", flush=True)
+def _judge_groq_text(text: str, feats: dict, rel: dict, env: list | None = None) -> dict:
     rel_line = f"\n和她平时相比: {json.dumps(rel, ensure_ascii=False)}" if rel else "\n(个人基线还在学习中)"
     cues = [x["label"] for x in (env or []) if x.get("label")]
     env_line = f"\n同时听到的声音线索: {'、'.join(cues)}" if cues else ""
@@ -318,6 +432,15 @@ def judge(text: str, feats: dict, rel: dict, env: list | None = None, wav_bytes:
     out = _parse_judge_json(raw)
     out["judge_by"] = "groq"
     return out
+
+
+def judge(text: str, feats: dict, rel: dict, env: list | None = None, wav_bytes: bytes | None = None) -> dict:
+    if GEMINI_KEY and wav_bytes:
+        try:
+            return _judge_gemini_audio(wav_bytes, text, rel, env=env)
+        except Exception as exc:
+            print(f"[ears] Gemini 原生音频情绪判断回退 Groq: {exc}", flush=True)
+    return _judge_groq_text(text, feats, rel, env=env)
 
 
 def fire_webhook(entry: dict) -> None:
@@ -379,19 +502,44 @@ async def listen(file: UploadFile = File(...)):
                 return {"ts": entry["ts"], "text": "", "emotion": "",
                         "hint": hint, "speaker": speaker,
                         "similarity": similarity, "env_sounds": env}
-            text_fut = pool.submit(transcribe, str(wav))
-            try:
-                text = text_fut.result()
-            except Exception as exc:
-                return JSONResponse({"error": f"转写失败: {exc}"}, status_code=502)
+            if GEMINI_KEY:
+                try:
+                    if wav.stat().st_size <= 8 * 1024 * 1024:
+                        wav_bytes = wav.read_bytes()
+                except Exception:
+                    wav_bytes = None
+            use_gemini_direct = bool(GEMINI_KEY and GEMINI_STT and wav_bytes)
+            text_fut = None if use_gemini_direct else pool.submit(transcribe, str(wav))
             feats = feats_fut.result()
             env = env_fut.result()
-        if GEMINI_KEY and text:
-            try:
-                if wav.stat().st_size <= 8 * 1024 * 1024:
-                    wav_bytes = wav.read_bytes()
-            except Exception:
-                wav_bytes = None
+            rel = relative_view(feats)
+            emo = None
+            text = ""
+            gemini_failed = False
+            if use_gemini_direct:
+                try:
+                    emo = _listen_gemini_audio(wav_bytes, rel, env=env)
+                    text = emo.get("text", "")
+                except Exception as exc:
+                    gemini_failed = True
+                    print(f"[ears] Gemini 一步转写+情绪失败, 回退备用链路: {exc}", flush=True)
+                    try:
+                        text = transcribe(str(wav))
+                    except Exception as asr_exc:
+                        print(f"[ears] 备用转写失败: {asr_exc}", flush=True)
+                        return JSONResponse({"error": f"转写失败: {asr_exc}"}, status_code=502)
+            else:
+                try:
+                    text = text_fut.result()
+                except Exception as exc:
+                    print(f"[ears] 转写失败: {exc}", flush=True)
+                    return JSONResponse({"error": f"转写失败: {exc}"}, status_code=502)
+        if not text:
+            return {
+                "ts": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
+                "text": "", "emotion": "", "confidence": 0, "hint": "没听清",
+                "relative": {}, "speaker": speaker, "similarity": similarity, "env_sounds": env,
+            }
         if KEEP_AUDIO:
             try:
                 CLIPS_DIR.mkdir(parents=True, exist_ok=True)
@@ -402,16 +550,19 @@ async def listen(file: UploadFile = File(...)):
                     clip_name = ""
             except Exception:
                 clip_name = ""
-    rel = relative_view(feats)
-    try:
-        emo = judge(text, feats, rel, env=env, wav_bytes=wav_bytes)
-    except Exception as exc:
-        import traceback
-        traceback.print_exc()
-        emo = {"emotion": "平静", "confidence": 0.0, "hint": f"情绪判断失败: {exc}"}
-    corrected = emo.get("text")
-    if isinstance(corrected, str) and corrected.strip():
-        text = corrected.strip()
+    if emo is None:
+        try:
+            if gemini_failed:
+                emo = _judge_groq_text(text, feats, rel, env=env)
+            else:
+                emo = judge(text, feats, rel, env=env, wav_bytes=wav_bytes)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            emo = {"emotion": "平静", "confidence": 0.0, "hint": f"情绪判断失败: {exc}"}
+        corrected = emo.get("text")
+        if isinstance(corrected, str) and corrected.strip():
+            text = corrected.strip()
     entry = {
         "ts": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
         "text": text, "emotion": emo.get("emotion", "平静"),
@@ -492,8 +643,15 @@ def stats():
                     today["groq"] += 1
     today["seconds"] = round(today["seconds"], 1)
     month["seconds"] = round(month["seconds"], 1)
-    asr_base_l = ASR_BASE.lower()
-    asr_provider = "siliconflow" if "siliconflow" in asr_base_l else ("groq" if "groq" in asr_base_l else "custom")
+    if GEMINI_KEY and GEMINI_STT:
+        asr_provider = "gemini"
+        asr_model = GEMINI_MODEL
+        asr_free = True
+    else:
+        asr_base_l = ASR_BASE.lower()
+        asr_provider = "siliconflow" if "siliconflow" in asr_base_l else ("groq" if "groq" in asr_base_l else "custom")
+        asr_model = ASR_MODEL
+        asr_free = "sensevoice" in ASR_MODEL.lower() and asr_provider == "siliconflow"
     return {
         "ok": True,
         "today": today,
@@ -501,8 +659,8 @@ def stats():
         "total": total,
         "emotionAudio": bool(GEMINI_KEY),
         "asrProvider": asr_provider,
-        "asrModel": ASR_MODEL,
-        "asrFree": "sensevoice" in ASR_MODEL.lower() and asr_provider == "siliconflow",
+        "asrModel": asr_model,
+        "asrFree": asr_free,
         "geminiModel": GEMINI_MODEL if GEMINI_KEY else "",
         "geminiDailyLimit": int(_env("GEMINI_DAILY_LIMIT", "250") or 250),
     }
