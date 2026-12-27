@@ -236,34 +236,32 @@ _DEFAULT_ZH_WHISPER_PROMPT = "以下是普通话简体中文日常对话。"
 
 
 def _clean_whisper_payload(payload: dict) -> str:
-    """结合 Whisper verbose_json 的 segments 与广告黑名单，过滤纯静音幻觉。"""
+    """只拦截整条纯静音或明确的片尾广告幻觉，绝不按分数砍掉正常说话的任何一段。"""
     segments = payload.get("segments")
     if isinstance(segments, list):
         if not segments:
             return ""
+        valid_segs = [s for s in segments if isinstance(s, dict)]
+        if not valid_segs:
+            return ""
+        nsps = [float(s.get("no_speech_prob") or 0.0) for s in valid_segs]
+        # 只有整条录音的每一段都被 Whisper 判为极高概率纯静音，才整条判空
+        if all(p >= 0.90 for p in nsps):
+            return ""
         kept = []
-        for seg in segments:
-            if not isinstance(seg, dict):
-                continue
+        for seg in valid_segs:
             seg_text = _ASR_TAG_RE.sub("", str(seg.get("text") or "")).strip()
-            if not seg_text:
-                continue
-            nsp = float(seg.get("no_speech_prob") or 0.0)
-            avg_lp = seg.get("avg_logprob")
-            avg_lp = float(avg_lp) if avg_lp is not None else 0.0
-            if nsp >= 0.85 or (nsp >= 0.65 and avg_lp <= -0.8):
-                continue
-            if _WHISPER_AD_RE.search(seg_text):
-                continue
-            norm = _PUNCT_SPACE_RE.sub("", seg_text).lower()
-            if not norm or norm in _WHISPER_OUTRO_ONLY:
-                continue
-            if norm in _WHISPER_SOFT_HALLUCINATION and (nsp >= 0.35 or avg_lp <= -0.7):
+            if not seg_text or _WHISPER_AD_RE.search(seg_text):
                 continue
             kept.append(seg_text)
         text = "".join(kept).strip()
-    else:
-        text = _ASR_TAG_RE.sub("", str(payload.get("text") or "")).strip()
+        norm_all = _PUNCT_SPACE_RE.sub("", text).lower()
+        if not text or not norm_all or norm_all in _WHISPER_OUTRO_ONLY or _WHISPER_AD_RE.search(text):
+            return ""
+        if norm_all in _WHISPER_SOFT_HALLUCINATION and all(p >= 0.65 for p in nsps):
+            return ""
+        return text
+    text = _ASR_TAG_RE.sub("", str(payload.get("text") or "")).strip()
     norm_all = _PUNCT_SPACE_RE.sub("", text).lower()
     if not text or not norm_all or norm_all in _WHISPER_OUTRO_ONLY or _WHISPER_AD_RE.search(text):
         return ""
@@ -409,15 +407,16 @@ def _judge_gemini_audio(wav_bytes: bytes, text: str, rel: dict, env: list | None
         "1. 优先相信你亲耳听到的真实语气和语调, 不要把正常日常聊天硬猜成紧张/低落/委屈; 没有明显情绪起伏就选「平静」。\n"
         "2. 带着明显笑意、轻快上扬再选「开心/兴奋」; 声音软糯、拖音黏人选「撒娇」; 嘴上说没事但语气发闷/叹气/委屈才选「嘴硬/委屈」。\n"
         "3. hint 用一句简短自然的中文描述你听到的说话状态(比如语气温柔轻快、带点笑意、听起来有点困等), 不许编造没说的原因或事件。\n"
-        "4. text 请对照你亲耳听到的原声, 一律整理为简体中文, 修正参考转写里的繁体字、生僻字、同音错别字、专有名词或人名; 只修正错字与繁体, 绝不增删句子、不改口癖、不翻译。\n"
-        '只输出JSON: {"emotion":"...","confidence":0.0到1.0,"hint":"...","text":"校对后的完整简体原话"}'
+        "4. text 请对照你亲耳听到的原声校对完整原话: 中文部分一律用简体中文, 英文词句请保留英文原词绝不翻译; "
+        "修正参考转写里的繁体字、生僻字、同音错别字、漏掉的后半句或听错的英文, 绝不编造没说过的内容、不改口癖。\n"
+        '只输出JSON: {"emotion":"...","confidence":0.0到1.0,"hint":"...","text":"校对后的完整原话"}'
     )
     out = _gemini_generate_audio_json(wav_bytes, prompt, max_tokens=1024)
     out["judge_by"] = "gemini"
     fixed = out.get("text")
     if isinstance(fixed, str):
         fixed = fixed.strip()
-        if fixed and (not text or 0.4 * len(text) <= len(fixed) <= 2.2 * len(text) + 6):
+        if fixed and len(fixed) <= max(len(text) * 6, 400):
             out["text"] = fixed
         else:
             out.pop("text", None)

@@ -145,15 +145,35 @@ class TestWhisperFilterAndFallback(unittest.TestCase):
             "",
         )
 
-    def test_preserves_normal_speech(self):
+    def test_preserves_normal_speech_including_low_confidence_trailing_and_english(self):
         out = server._clean_whisper_payload({
-            "text": "我今天有点困，想早点睡",
+            "text": "我今天有点困，想看个 Netflix",
             "segments": [
                 {"text": "我今天有点困，", "no_speech_prob": 0.05, "avg_logprob": -0.2},
-                {"text": "想早点睡", "no_speech_prob": 0.08, "avg_logprob": -0.25},
+                # 以前后半段停顿/英文信心分一低就会被误吞，现在必须完整保留
+                {"text": "想看个 Netflix", "no_speech_prob": 0.78, "avg_logprob": -1.1},
             ],
         })
-        self.assertEqual(out, "我今天有点困，想早点睡")
+        self.assertEqual(out, "我今天有点困，想看个 Netflix")
+
+    def test_gemini_proofread_can_restore_dropped_tail_and_keep_english(self):
+        def fake_post(url, **kw):
+            return _FakeResp({
+                "candidates": [{"content": {"parts": [{
+                    "text": json.dumps({
+                        "emotion": "平静",
+                        "confidence": 0.85,
+                        "hint": "日常聊天",
+                        "text": "刚才我想说 I really want some coffee today",
+                    }, ensure_ascii=False)
+                }]}}]
+            })
+
+        with mock.patch.object(server, "GEMINI_KEY", "gem-key"), \
+             mock.patch.object(server, "GEMINI_MODEL", "gemini-3.5-flash-lite"), \
+             mock.patch.object(server._session, "post", side_effect=fake_post):
+            out = server._judge_gemini_audio(b"RIFF", "刚才我想说", {})
+        self.assertEqual(out["text"], "刚才我想说 I really want some coffee today")
 
     def test_siliconflow_timeout_falls_back_to_groq_with_zh_prompt(self):
         with tempfile.NamedTemporaryFile(suffix=".wav") as f:
