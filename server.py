@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import hmac
 import json
 import os
@@ -56,9 +56,11 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite")
 GEMINI_STT = os.environ.get("GEMINI_STT", "1") != "0"
 GEMINI_TIMEOUT_S = int(os.environ.get("GEMINI_TIMEOUT_S", "20") or 20)
-ASR_KEY = os.environ.get("ASR_API_KEY", "") or GROQ_KEY
 ASR_BASE = os.environ.get("ASR_BASE_URL", "https://api.groq.com/openai/v1")
 ASR_MODEL = os.environ.get("ASR_MODEL", "whisper-large-v3")
+# 硅基流动必须使用单独配置的凭证，不能把 Groq 的凭证带过去。
+SILICONFLOW = ASR_BASE.rstrip("/") == "https://api.siliconflow.cn/v1"
+ASR_KEY = os.environ.get("ASR_API_KEY", "") or ("" if SILICONFLOW else GROQ_KEY)
 ASR_LANG = os.environ.get("ASR_LANG", "zh")
 ASR_PROMPT = os.environ.get("ASR_PROMPT", "")
 ASR_TIMEOUT_S = int(os.environ.get("ASR_TIMEOUT_S", "12") or 12)
@@ -109,7 +111,7 @@ async def token_gate(request, call_next):
 def health():
     return {
         "ok": True,
-        "asr": bool(ASR_KEY or (GEMINI_KEY and GEMINI_STT)),
+        "asr": bool(ASR_KEY or (GEMINI_KEY and GEMINI_STT) or (SILICONFLOW and GROQ_KEY)),
         "emotion_audio": bool(GEMINI_KEY),
         "auth": bool(EARS_TOKEN),
     }
@@ -235,6 +237,17 @@ _WHISPER_SOFT_HALLUCINATION = {
 _DEFAULT_ZH_WHISPER_PROMPT = "以下是普通话简体中文日常对话。"
 
 
+def _clean_transcript(text: str) -> str:
+    text = _ASR_TAG_RE.sub("", text).strip()
+    norm = _PUNCT_SPACE_RE.sub("", text).lower()
+    if not norm or norm in _WHISPER_OUTRO_ONLY or _WHISPER_AD_RE.search(text):
+        return ""
+    # 只匹配片尾，保留正文里讨论“欢迎订阅我的频道”的正常对话。
+    if re.search(r"(?:欢|歡)迎(?:大家)?[订訂][阅閱](?:我[们們]?的|本)[频頻]道$", norm):
+        return ""
+    return text
+
+
 def _clean_whisper_payload(payload: dict) -> str:
     """只拦截整条纯静音或明确的片尾广告幻觉，绝不按分数砍掉正常说话的任何一段。"""
     segments = payload.get("segments")
@@ -254,18 +267,12 @@ def _clean_whisper_payload(payload: dict) -> str:
             if not seg_text or _WHISPER_AD_RE.search(seg_text):
                 continue
             kept.append(seg_text)
-        text = "".join(kept).strip()
+        text = _clean_transcript("".join(kept))
         norm_all = _PUNCT_SPACE_RE.sub("", text).lower()
-        if not text or not norm_all or norm_all in _WHISPER_OUTRO_ONLY or _WHISPER_AD_RE.search(text):
-            return ""
         if norm_all in _WHISPER_SOFT_HALLUCINATION and all(p >= 0.65 for p in nsps):
             return ""
         return text
-    text = _ASR_TAG_RE.sub("", str(payload.get("text") or "")).strip()
-    norm_all = _PUNCT_SPACE_RE.sub("", text).lower()
-    if not text or not norm_all or norm_all in _WHISPER_OUTRO_ONLY or _WHISPER_AD_RE.search(text):
-        return ""
-    return text
+    return _clean_transcript(payload.get("text") or "")
 
 
 def _call_asr(wav_path: str, base: str, key: str, model: str, timeout_s: int) -> str:
@@ -292,8 +299,9 @@ def _call_asr(wav_path: str, base: str, key: str, model: str, timeout_s: int) ->
     payload = r.json()
     if is_whisper:
         return _clean_whisper_payload(payload)
-    text = (payload.get("text") or "").strip()
-    return _ASR_TAG_RE.sub("", text).strip()
+    if not isinstance(payload.get("text"), str):
+        raise ValueError("转写接口未返回文字字段")
+    return _clean_transcript(payload["text"])
 
 
 def transcribe(wav_path: str) -> str:
@@ -349,7 +357,7 @@ def _gemini_generate_audio_json(wav_bytes: bytes, prompt: str, max_tokens: int =
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
                 json=payload,
-                proxies=_proxies, timeout=GEMINI_TIMEOUT_S)
+                proxies=_proxies, timeout=min(GEMINI_TIMEOUT_S, 8) if SILICONFLOW else GEMINI_TIMEOUT_S)
             r.raise_for_status()
             parts = r.json()["candidates"][0]["content"]["parts"]
             raw = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
@@ -385,11 +393,12 @@ def _listen_gemini_audio(wav_bytes: bytes, rel: dict, env: list | None = None) -
         '只输出JSON: {"text":"转写后的完整简体中文原话(无人声则空字符串)","emotion":"...","confidence":0.0到1.0,"hint":"..."}'
     )
     out = _gemini_generate_audio_json(wav_bytes, prompt, max_tokens=1024)
-    text = str(out.get("text") or "").strip()
-    norm = _PUNCT_SPACE_RE.sub("", text).lower()
-    if not text or not norm or norm in _WHISPER_OUTRO_ONLY or _WHISPER_AD_RE.search(text):
-        text = ""
-    out["text"] = text
+    if not isinstance(out.get("text"), str):
+        raise ValueError("Gemini 未返回转写字段")
+    raw = out["text"]
+    out["text"] = _clean_transcript(raw)
+    if SILICONFLOW and not out["text"] and _PUNCT_SPACE_RE.sub("", _ASR_TAG_RE.sub("", raw)):
+        raise ValueError("疑似片尾广告")
     out["judge_by"] = "gemini"
     out["asr_by"] = "gemini"
     return out
@@ -400,28 +409,18 @@ def _judge_gemini_audio(wav_bytes: bytes, text: str, rel: dict, env: list | None
     cues = [x["label"] for x in (env or []) if x.get("label")]
     env_line = f"\n环境声线索: {'、'.join(cues)}" if cues else ""
     prompt = (
-        "你在帮一个AI伴侣仔细听主人发来的这段原声语音, 判断她此刻真实的情绪和语气, 并顺手校对语音转写。\n"
+        "你在帮一个AI伴侣仔细听主人发来的这段原声语音, 只判断她此刻真实的情绪和语气, 不要输出转写。\n"
         f"语音转写参考:「{text}」{rel_line}{env_line}\n"
         f"请直接结合你听到的真实语调、笑意、停顿、气声、尾音起伏与说话内容, 从这些标签里选1个最贴切的: {'/'.join(EMOTIONS)}\n"
         "判断原则:\n"
         "1. 优先相信你亲耳听到的真实语气和语调, 不要把正常日常聊天硬猜成紧张/低落/委屈; 没有明显情绪起伏就选「平静」。\n"
         "2. 带着明显笑意、轻快上扬再选「开心/兴奋」; 声音软糯、拖音黏人选「撒娇」; 嘴上说没事但语气发闷/叹气/委屈才选「嘴硬/委屈」。\n"
         "3. hint 用一句简短自然的中文描述你听到的说话状态(比如语气温柔轻快、带点笑意、听起来有点困等), 不许编造没说的原因或事件。\n"
-        "4. text 请对照你亲耳听到的原声校对完整原话: 中文部分一律用简体中文, 英文词句请保留英文原词绝不翻译; "
-        "修正参考转写里的繁体字、生僻字、同音错别字、漏掉的后半句或听错的英文, 绝不编造没说过的内容、不改口癖。\n"
-        '只输出JSON: {"emotion":"...","confidence":0.0到1.0,"hint":"...","text":"校对后的完整原话"}'
+        '只输出JSON: {"emotion":"...","confidence":0.0到1.0,"hint":"..."}'
     )
     out = _gemini_generate_audio_json(wav_bytes, prompt, max_tokens=1024)
     out["judge_by"] = "gemini"
-    fixed = out.get("text")
-    if isinstance(fixed, str):
-        fixed = fixed.strip()
-        if fixed and len(fixed) <= max(len(text) * 6, 400):
-            out["text"] = fixed
-        else:
-            out.pop("text", None)
-    else:
-        out.pop("text", None)
+    out.pop("text", None)
     return out
 
 
@@ -446,7 +445,7 @@ def _judge_groq_text(text: str, feats: dict, rel: dict, env: list | None = None)
         headers={"Authorization": f"Bearer {LLM_KEY}", "Content-Type": "application/json"},
         json={"model": LLM_MODEL, "max_tokens": 200, "temperature": 0.2,
               "messages": [{"role": "user", "content": prompt}]},
-        proxies=_proxies, timeout=30)
+        proxies=_proxies, timeout=5 if SILICONFLOW else 30)
     r.raise_for_status()
     raw = r.json()["choices"][0]["message"]["content"].strip()
     out = _parse_judge_json(raw)
@@ -461,6 +460,37 @@ def judge(text: str, feats: dict, rel: dict, env: list | None = None, wav_bytes:
         except Exception as exc:
             print(f"[ears] Gemini 原生音频情绪判断回退 Groq: {exc}", flush=True)
     return _judge_groq_text(text, feats, rel, env=env)
+
+
+def _sense_first(primary: Future | None, wav_path: str, wav_bytes: bytes | None,
+                 rel: dict, env: list) -> tuple[str, dict | None, str]:
+    """每条从头选路。成功的原话只读，语气判断失败也不重新转写。"""
+    failed = False
+    if primary is not None:
+        try:
+            text = primary.result()
+            if text:
+                return text, None, "siliconflow"
+        except Exception as exc:
+            failed = True
+            print(f"[ears] SiliconFlow 转写失败: {type(exc).__name__}", flush=True)
+    if GEMINI_KEY and GEMINI_STT and wav_bytes:
+        try:
+            result = _listen_gemini_audio(wav_bytes, rel, env)
+            if result["text"]:
+                return result["text"], result, "gemini"
+            # 两次均未听清时不要让 Whisper 从静音里猜词。
+            if primary is not None and not failed:
+                return "", None, ""
+        except Exception as exc:
+            failed = True
+            print(f"[ears] Gemini 转写失败: {type(exc).__name__}", flush=True)
+    if GROQ_KEY:
+        text = _call_asr(wav_path, GROQ_ASR_BASE, GROQ_KEY, GROQ_ASR_MODEL, 12)
+        return text, None, "groq"
+    if failed or primary is None:
+        raise RuntimeError("转写服务不可用")
+    return "", None, ""
 
 
 def fire_webhook(entry: dict) -> None:
@@ -529,14 +559,27 @@ async def listen(file: UploadFile = File(...)):
                 except Exception:
                     wav_bytes = None
             use_gemini_direct = bool(GEMINI_KEY and GEMINI_STT and wav_bytes)
-            text_fut = None if use_gemini_direct else pool.submit(transcribe, str(wav))
+            if SILICONFLOW:
+                text_fut = pool.submit(
+                    _call_asr, str(wav), ASR_BASE, ASR_KEY, ASR_MODEL, min(ASR_TIMEOUT_S, 8)
+                ) if ASR_KEY else None
+            else:
+                text_fut = None if use_gemini_direct else pool.submit(transcribe, str(wav))
             feats = feats_fut.result()
             env = env_fut.result()
             rel = relative_view(feats)
             emo = None
             text = ""
             gemini_failed = False
-            if use_gemini_direct:
+            asr_by = ""
+            if SILICONFLOW:
+                try:
+                    text, emo, asr_by = _sense_first(text_fut, str(wav), wav_bytes, rel, env)
+                    gemini_failed = asr_by == "groq" and use_gemini_direct
+                except Exception as exc:
+                    print(f"[ears] 备用转写失败: {type(exc).__name__}", flush=True)
+                    return JSONResponse({"error": "转写服务不可用"}, status_code=502)
+            elif use_gemini_direct:
                 try:
                     emo = _listen_gemini_audio(wav_bytes, rel, env=env)
                     text = emo.get("text", "")
@@ -577,17 +620,14 @@ async def listen(file: UploadFile = File(...)):
             else:
                 emo = judge(text, feats, rel, env=env, wav_bytes=wav_bytes)
         except Exception as exc:
-            import traceback
-            traceback.print_exc()
-            emo = {"emotion": "平静", "confidence": 0.0, "hint": f"情绪判断失败: {exc}"}
-        corrected = emo.get("text")
-        if isinstance(corrected, str) and corrected.strip():
-            text = corrected.strip()
+            print(f"[ears] 语气判断不可用: {type(exc).__name__}", flush=True)
+            emo = {"emotion": "", "confidence": 0.0, "hint": ""}
     entry = {
         "ts": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
         "text": text, "emotion": emo.get("emotion", "平静"),
         "confidence": emo.get("confidence", 0), "hint": emo.get("hint", ""),
         "judge_by": emo.get("judge_by", ""),
+        "asr_by": asr_by or emo.get("asr_by", ""),
         "features": feats, "relative": rel, "audio": clip_name,
         "speaker": speaker, "similarity": similarity, "env_sounds": env,
     }
@@ -663,7 +703,9 @@ def stats():
                     today["groq"] += 1
     today["seconds"] = round(today["seconds"], 1)
     month["seconds"] = round(month["seconds"], 1)
-    if GEMINI_KEY and GEMINI_STT:
+    if SILICONFLOW and not ASR_KEY and not (GEMINI_KEY and GEMINI_STT):
+        asr_provider, asr_model, asr_free = ("groq", GROQ_ASR_MODEL, False) if GROQ_KEY else ("", "", False)
+    elif GEMINI_KEY and GEMINI_STT and not (SILICONFLOW and ASR_KEY):
         asr_provider = "gemini"
         asr_model = GEMINI_MODEL
         asr_free = True

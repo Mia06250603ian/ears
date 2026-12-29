@@ -156,7 +156,7 @@ class TestWhisperFilterAndFallback(unittest.TestCase):
         })
         self.assertEqual(out, "我今天有点困，想看个 Netflix")
 
-    def test_gemini_proofread_can_restore_dropped_tail_and_keep_english(self):
+    def test_mood_cannot_rewrite_transcript(self):
         def fake_post(url, **kw):
             return _FakeResp({
                 "candidates": [{"content": {"parts": [{
@@ -173,7 +173,7 @@ class TestWhisperFilterAndFallback(unittest.TestCase):
              mock.patch.object(server, "GEMINI_MODEL", "gemini-3.5-flash-lite"), \
              mock.patch.object(server._session, "post", side_effect=fake_post):
             out = server._judge_gemini_audio(b"RIFF", "刚才我想说", {})
-        self.assertEqual(out["text"], "刚才我想说 I really want some coffee today")
+        self.assertNotIn("text", out)
 
     def test_siliconflow_timeout_falls_back_to_groq_with_zh_prompt(self):
         with tempfile.NamedTemporaryFile(suffix=".wav") as f:
@@ -206,7 +206,8 @@ class TestWhisperFilterAndFallback(unittest.TestCase):
 
 
 class TestListenPipeline(unittest.TestCase):
-    def _run_listen(self, fake_post, *, gemini_key="gem-key", groq_key="groq-key", asr_base="https://api.groq.com/openai/v1"):
+    def _run_listen(self, fake_post, *, gemini_key="gem-key", groq_key="groq-key", asr_base="https://api.groq.com/openai/v1", sf_key="sf-key"):
+        sf = "siliconflow" in asr_base
         wav_bytes = _make_wav_bytes(1.2)
         with tempfile.TemporaryDirectory() as td:
             data_dir = Path(td)
@@ -223,9 +224,10 @@ class TestListenPipeline(unittest.TestCase):
                  mock.patch.object(server, "GEMINI_KEY", gemini_key), \
                  mock.patch.object(server, "GEMINI_STT", True), \
                  mock.patch.object(server, "GROQ_KEY", groq_key), \
-                 mock.patch.object(server, "ASR_KEY", groq_key), \
+                 mock.patch.object(server, "SILICONFLOW", sf), \
+                 mock.patch.object(server, "ASR_KEY", sf_key if sf else groq_key), \
                  mock.patch.object(server, "ASR_BASE", asr_base), \
-                 mock.patch.object(server, "ASR_MODEL", "whisper-large-v3"), \
+                 mock.patch.object(server, "ASR_MODEL", "FunAudioLLM/SenseVoiceSmall" if sf else "whisper-large-v3"), \
                  mock.patch.object(server, "LLM_KEY", groq_key), \
                  mock.patch.object(server, "KEEP_AUDIO", False), \
                  mock.patch.object(server, "acoustic_features", return_value={"duration_s": 1.2, "pitch_hz": 210.0}), \
@@ -237,6 +239,88 @@ class TestListenPipeline(unittest.TestCase):
                 stats = server.stats()
                 logged = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()] if log_file.exists() else []
                 return res, stats, logged
+
+    def _sense(self, primary, gemini="欢迎订阅我的频道", whisper="兜底原话", **kw):
+        calls = []
+        def fake_post(url, **args):
+            if "siliconflow" in url:
+                calls.append("sense")
+                if primary is None:
+                    raise TimeoutError()
+                return _FakeResp({"text": primary})
+            if "googleapis" in url:
+                prompt = args["json"]["contents"][0]["parts"][1]["text"]
+                calls.append("mood" if "不要输出转写" in prompt else "gemini")
+                if gemini is None:
+                    return _FakeResp({}, 429)
+                raw = json.dumps({"text": gemini, "emotion": "开心"})
+                return _FakeResp({"candidates": [{"content": {"parts": [{"text": raw}]}}]})
+            if "/audio/transcriptions" in url:
+                calls.append("whisper")
+                if whisper is None:
+                    return _FakeResp({}, 503)
+                return _FakeResp({"segments": [{"text": whisper}]})
+            calls.append("text mood")
+            return _FakeResp({"choices": [{"message": {"content": '{"emotion":"平静"}'}}]})
+
+        result, stats, logged = self._run_listen(
+            fake_post, asr_base="https://api.siliconflow.cn/v1", **kw)
+        return calls, result, stats, logged
+
+    def test_sense_recovers_on_next_message_and_mood_cannot_replace_words(self):
+        for primary in ["今天喝 coffee", None, "我回来啦"]:
+            calls, result, stats, logged = self._sense(primary, "备用原话")
+            self.assertEqual(calls, ["sense", "mood" if primary else "gemini"])
+            self.assertEqual(result["text"], primary or "备用原话")
+            self.assertEqual(result["emotion"], "开心")
+            self.assertEqual(stats["asrProvider"], "siliconflow")
+            self.assertEqual(logged[0]["asr_by"], "siliconflow" if primary else "gemini")
+
+    def test_sense_empty_or_ad_uses_audio_fallback(self):
+        for bad in ["", "<|zh|>", "欢迎订阅我的频道。", "歡迎訂閱我的頻道", "晚安，欢迎订阅我的频道"]:
+            calls, result, _, _ = self._sense(bad, "我刚回家")
+            self.assertEqual(calls, ["sense", "gemini"])
+            self.assertEqual(result["text"], "我刚回家")
+        phrase = "我说的是欢迎订阅我的频道这几个字"
+        self.assertEqual(self._sense(phrase)[1]["text"], phrase)
+
+    def test_sense_and_gemini_fail_then_whisper(self):
+        for bad in [None, "欢迎订阅我的频道"]:
+            calls, result, _, logged = self._sense(None, bad)
+            self.assertEqual(calls, ["sense"] + ["gemini"] * (2 if bad is None else 1) + ["whisper", "text mood"])
+            self.assertEqual(result["text"], "兜底原话")
+            self.assertEqual(logged[0]["asr_by"], "groq")
+
+    def test_silence_or_all_ads_never_logged(self):
+        for bad in ["", "欢迎订阅我的频道"]:
+            calls, result, _, logged = self._sense(bad, bad, bad)
+            self.assertEqual(result["text"], "")
+            self.assertEqual(logged, [])
+            if not bad:
+                self.assertEqual(calls, ["sense", "gemini"])
+
+    def test_total_outage_is_retryable_and_not_logged(self):
+        calls, result, _, logged = self._sense(None, None, None)
+        self.assertEqual(calls[-1], "whisper")
+        self.assertEqual(result.status_code, 502)
+        self.assertEqual(logged, [])
+
+    def test_gemini_disabled_sense_then_whisper(self):
+        calls, result, _, logged = self._sense(None, gemini_key="")
+        self.assertEqual(calls, ["sense", "whisper", "text mood"])
+        self.assertEqual(result["text"], "兜底原话")
+        self.assertEqual(len(logged), 1)
+
+    def test_missing_sense_key_skips_sense(self):
+        calls, result, stats, _ = self._sense(None, "听清了", sf_key="")
+        self.assertEqual(calls, ["gemini"])
+        self.assertEqual(stats["asrProvider"], "gemini")
+        self.assertEqual(result["text"], "听清了")
+
+    def test_mood_outage_keeps_sense_text(self):
+        calls, result, _, _ = self._sense("今晚好冷", None)
+        self.assertEqual(calls, ["sense", "mood", "mood", "text mood"])
+        self.assertEqual(result["text"], "今晚好冷")
 
     def test_gemini_one_shot_success_uses_single_call_and_updates_stats(self):
         calls = []
