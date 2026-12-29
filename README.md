@@ -173,8 +173,13 @@ const d = await r.json();
 **Q：换了麦克风/搬了家/感冒了一周，基线不准了想重来？**
 删掉 `data/profile.json`，基线归零重新学（8句重新认识你）；历史文字记录不受影响。想连记录一起清空，删整个 `data/` 目录。
 
-**Q：录了但转写文不对题，冒出"点赞订阅"之类的话？**
-录音太短（<0.5秒）时 Whisper 会幻觉。ears 已在服务端拦截过短录音，遇到就重说一次。
+**Q：怎样让每条录音优先走硅基流动？**
+
+把 `ASR_BASE_URL` 设为 `https://api.siliconflow.cn/v1`，`ASR_MODEL` 设为 `FunAudioLLM/SenseVoiceSmall`，单独配置 `ASR_API_KEY`。缺少专用凭证时跳过硅基流动。保留 `GEMINI_STT=1` 和已配置的 Gemini、Groq 服务作为备用。转写顺序以 `server.py` 的 `listen` 和 `_sense_first` 为准。
+
+- 每条都先试硅基流动，超时、报错、空结果或疑似片尾广告时，交给 Gemini 听原声。Gemini 失败或返回广告再试 Groq Whisper。两次都没听清时停止，避免从静音中猜词。Gemini 未启用或音频超出其大小限制时直接用 Whisper 兜底。
+- 语气分析仍会向已配置的 Gemini 发送原声，另做语气判断的模型不能覆盖原话。成功记录的 `asr_by` 表示实际转写来源，`judge_by` 表示语气来源。`/api/stats` 的 `asrProvider` 是配置的首选，不能用来推断某一条的实际来源。
+- 服务均出错时返回 HTTP 502，识别不到内容时返回空文字，两者均不写入个人基线。广告匹配是启发式规则，真实说出的同款片尾也可能被过滤。离线回归用 `python3 -B -m unittest test_asr`。
 
 **Q：报错 ProxyError / 连不上 api.groq.com？**
 国内网络需要代理。`.env` 里 `PROXY` 填你的代理端口：Clash 默认 `http://127.0.0.1:7890`，v2rayN 默认 `http://127.0.0.1:10809`。代理软件掉线也是同样报错。
